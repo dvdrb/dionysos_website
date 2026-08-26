@@ -22,7 +22,7 @@
     "next-intl": "^4.3.7",
     "react": "19.1.0",
     "react-dom": "19.1.0",
-    "swiper": "^11.2.10"
+    "swiper": "^12.1.2"
   },
   "devDependencies": {
     "@biomejs/biome": "2.2.0",
