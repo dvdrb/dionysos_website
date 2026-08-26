@@ -40,21 +40,89 @@ function stripOrderPrefix(slug: string): string {
   return s || slug;
 }
 
-async function listLocalCategory(menu: string, slug: string, fallbackSlug?: string) {
+type LocalMenuFile = {
+  file: string;
+  url: string;
+  width?: number;
+  height?: number;
+};
+
+async function getWebpDimensions(filePath: string) {
+  if (path.extname(filePath).toLowerCase() !== ".webp") return undefined;
+
+  const file = await fs.open(filePath, "r");
+  try {
+    const header = Buffer.alloc(30);
+    const { bytesRead } = await file.read(header, 0, header.length, 0);
+    if (
+      bytesRead < header.length ||
+      header.toString("ascii", 0, 4) !== "RIFF" ||
+      header.toString("ascii", 8, 12) !== "WEBP"
+    ) {
+      return undefined;
+    }
+
+    const chunkType = header.toString("ascii", 12, 16);
+    if (chunkType === "VP8X") {
+      return {
+        width: 1 + header.readUIntLE(24, 3),
+        height: 1 + header.readUIntLE(27, 3),
+      };
+    }
+    if (chunkType === "VP8L" && header[20] === 0x2f) {
+      return {
+        width: 1 + header[21] + ((header[22] & 0x3f) << 8),
+        height:
+          1 +
+          (header[22] >> 6) +
+          (header[23] << 2) +
+          ((header[24] & 0x0f) << 10),
+      };
+    }
+    if (
+      chunkType === "VP8 " &&
+      header[23] === 0x9d &&
+      header[24] === 0x01 &&
+      header[25] === 0x2a
+    ) {
+      return {
+        width: header.readUInt16LE(26) & 0x3fff,
+        height: header.readUInt16LE(28) & 0x3fff,
+      };
+    }
+    return undefined;
+  } finally {
+    await file.close();
+  }
+}
+
+async function listLocalCategory(
+  menu: string,
+  slug: string,
+  fallbackSlug?: string,
+) {
   const base = path.join(process.cwd(), "public", "menu", menu, slug);
   try {
     const entries = await fs.readdir(base, { withFileTypes: true });
-    return entries
-      .filter((e) => e.isFile() && IMG_EXT.has(path.extname(e.name).toLowerCase()))
-      .map((e) => ({
-        file: e.name,
-        url: `/menu/${menu}/${slug}/${e.name}`,
-      }));
+    return Promise.all(
+      entries
+        .filter(
+          (e) => e.isFile() && IMG_EXT.has(path.extname(e.name).toLowerCase()),
+        )
+        .map(async (e) => {
+          const dimensions = await getWebpDimensions(path.join(base, e.name));
+          return {
+            file: e.name,
+            url: `/menu/${menu}/${slug}/${e.name}`,
+            ...dimensions,
+          };
+        }),
+    );
   } catch {
     if (fallbackSlug && fallbackSlug !== slug) {
       return listLocalCategory(menu, fallbackSlug);
     }
-    return [] as { file: string; url: string }[];
+    return [] as LocalMenuFile[];
   }
 }
 
@@ -78,7 +146,10 @@ function compareItems(a: any, b: any): number {
   if (ai !== null && bi !== null) return ai - bi; // ascending numeric
   if (ai !== null) return -1; // numbered first
   if (bi !== null) return 1;
-  const cmp = an.localeCompare(bn, undefined, { numeric: true, sensitivity: "base" });
+  const cmp = an.localeCompare(bn, undefined, {
+    numeric: true,
+    sensitivity: "base",
+  });
   if (cmp !== 0) return cmp;
   const aid = typeof a.id === "number" ? a.id : Number.MAX_SAFE_INTEGER;
   const bid = typeof b.id === "number" ? b.id : Number.MAX_SAFE_INTEGER;
@@ -117,7 +188,13 @@ async function getMenuData(locale: string, menu: string) {
         for (const folderSlug of localCats.sort(compareCategoryFolders)) {
           const localFiles = await listLocalCategory(menu, folderSlug);
           const items = localFiles
-            .map((f, idx) => ({ id: -300000 - idx, image_url: f.url, alt_text: f.file }))
+            .map((f, idx) => ({
+              id: -300000 - idx,
+              image_url: f.url,
+              alt_text: f.file,
+              width: f.width,
+              height: f.height,
+            }))
             .sort(compareItems);
           const displaySlug = stripOrderPrefix(folderSlug);
           const friendly = displaySlug
@@ -125,7 +202,11 @@ async function getMenuData(locale: string, menu: string) {
             .filter(Boolean)
             .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
             .join(" ");
-          localOnlySections.push({ id: displaySlug, name: friendly || displaySlug, items });
+          localOnlySections.push({
+            id: displaySlug,
+            name: friendly || displaySlug,
+            items,
+          });
         }
         return localOnlySections;
       }
@@ -150,7 +231,7 @@ async function getMenuData(locale: string, menu: string) {
           image_url,
           alt_text
         )
-      `
+      `,
       )
       .eq("menu", menu)
       .order("id", { ascending: true });
@@ -172,7 +253,7 @@ async function getMenuData(locale: string, menu: string) {
           image_url,
           alt_text
         )
-      `
+      `,
       )
       .order("id", { ascending: true });
     data = res.data ?? [];
@@ -190,6 +271,8 @@ async function getMenuData(locale: string, menu: string) {
       id: -100000 - idx, // synthetic id for React keys
       image_url: f.url,
       alt_text: f.file,
+      width: f.width,
+      height: f.height,
     }));
 
     const dbItems = (category.menu_images || []).map((img: any) => ({
@@ -223,7 +306,13 @@ async function getMenuData(locale: string, menu: string) {
         const localFiles = await listLocalCategory(menu, folderSlug);
         if (localFiles.length === 0) continue;
         const items = localFiles
-          .map((f, idx) => ({ id: -200000 - idx, image_url: f.url, alt_text: f.file }))
+          .map((f, idx) => ({
+            id: -200000 - idx,
+            image_url: f.url,
+            alt_text: f.file,
+            width: f.width,
+            height: f.height,
+          }))
           .sort(compareItems);
         // Friendly name from slug: kebab-case -> Title Case
         const displaySlug = stripOrderPrefix(folderSlug);
@@ -232,7 +321,11 @@ async function getMenuData(locale: string, menu: string) {
           .filter(Boolean)
           .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
           .join(" ");
-        sections.push({ id: displaySlug, name: friendly || displaySlug, items });
+        sections.push({
+          id: displaySlug,
+          name: friendly || displaySlug,
+          items,
+        });
         presentSlugs.add(displaySlug);
       }
     } catch {}

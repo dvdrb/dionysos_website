@@ -1,10 +1,14 @@
 "use client";
 
-import React, { useState, useEffect, useRef } from "react";
 import Script from "next/script";
-import Head from "next/head";
 import { useLocale, useTranslations } from "next-intl";
-import Image from "next/image";
+import {
+  type RefObject,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 
 // Map Supabase public storage URLs to a local-first route (/images/<bucket>/<path>)
 const SUPABASE_URL = process.env.NEXT_PUBLIC_SUPABASE_URL || "";
@@ -31,6 +35,8 @@ export type MenuImageType = {
   id: number;
   image_url: string;
   alt_text: string | null;
+  width?: number;
+  height?: number;
 };
 
 export type SectionType = {
@@ -49,7 +55,7 @@ type CategoryNavProps = {
   activeCategory: string;
   onCategoryClick: (categoryId: string) => void;
   headerOffset: number;
-  navRef?: React.RefObject<HTMLDivElement>;
+  navRef: RefObject<HTMLDivElement | null>;
 };
 const CategoryNav = ({
   categories,
@@ -68,6 +74,7 @@ const CategoryNav = ({
         {categories.map((category) => (
           <button
             key={category.id}
+            type="button"
             onClick={() => onCategoryClick(category.id)}
             className={`px-6 py-2 text-sm font-semibold rounded-full transition-colors duration-300 flex-shrink-0
               ${
@@ -88,40 +95,47 @@ const CategoryNav = ({
 type MenuSectionProps = {
   id: string;
   items: MenuImageType[];
-  sectionIndex: number;
+  isLoaded: boolean;
+  isPrioritySection: boolean;
   scrollMarginTop: number;
 };
 const MenuSection = ({
   id,
   items,
-  sectionIndex,
+  isLoaded,
+  isPrioritySection,
   scrollMarginTop,
 }: MenuSectionProps) => {
   return (
-    <section
-      id={id}
-      style={{
-        contentVisibility: "auto",
-        containIntrinsicSize: "1200px",
-        scrollMarginTop,
-      }}
-    >
+    <section id={id} style={{ scrollMarginTop }}>
       <div className="container mx-auto px-2 sm:px-4">
         <div className="flex flex-col items-center gap-0">
           {items.map((item, itemIndex) => {
-            const isPriority = sectionIndex === 0 && itemIndex === 0;
+            const width = item.width ?? 1400;
+            const height = item.height ?? 1849;
+            const isPriority = isPrioritySection && itemIndex === 0;
             const src = optimizeUrl(item.image_url);
             return (
-              <img
+              <div
                 key={item.id}
-                src={src}
-                alt={item.alt_text ?? ""}
-                loading={isPriority ? "eager" : "lazy"}
-                fetchPriority={isPriority ? ("high" as any) : undefined}
-                decoding="async"
-                sizes="(max-width: 1024px) 100vw, 900px"
-                className="block w-full max-w-3xl select-none"
-              />
+                className={`relative w-full max-w-3xl ${
+                  isLoaded ? "" : "bg-white/5"
+                }`}
+                style={{ aspectRatio: `${width} / ${height}` }}
+              >
+                {isLoaded && (
+                  <img
+                    src={src}
+                    alt={item.alt_text ?? ""}
+                    width={width}
+                    height={height}
+                    loading={isPriority ? "eager" : "lazy"}
+                    fetchPriority={isPriority ? "high" : undefined}
+                    decoding="async"
+                    className="absolute inset-0 h-full w-full select-none object-contain"
+                  />
+                )}
+              </div>
             );
           })}
         </div>
@@ -146,31 +160,16 @@ export default function MenuClient({ sections }: { sections: SectionType[] }) {
     id,
     name: translateCategory(id, name),
   }));
-  const [activeCategory, setActiveCategory] = useState<string>(
-    navCategories[0]?.id ?? ""
+  const [activeCategory, setActiveCategory] = useState("");
+  const [headerOffset, setHeaderOffset] = useState(0);
+  const [navHeight, setNavHeight] = useState(0);
+  const [isCategoryReady, setIsCategoryReady] = useState(false);
+  const [loadedSections, setLoadedSections] = useState<Set<string>>(
+    () => new Set(),
   );
-  const [headerOffset, setHeaderOffset] = useState<number>(0);
-  const [navHeight, setNavHeight] = useState<number>(0);
-  const [deferRest, setDeferRest] = useState(false);
-  const navRef = useRef<HTMLDivElement>(null!);
-  const [lastTargetId, setLastTargetId] = useState<string | null>(null);
-
-  // Defer rendering of below-the-fold sections to after idle to improve LCP
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    const ric = (window as any).requestIdleCallback as
-      | ((cb: () => void, opts?: { timeout?: number }) => number)
-      | undefined;
-    let t: any;
-    if (ric) {
-      t = ric(() => setDeferRest(true), { timeout: 1500 });
-    } else {
-      t = setTimeout(() => setDeferRest(true), 200);
-    }
-    return () => {
-      if (t) clearTimeout(t);
-    };
-  }, []);
+  const navRef = useRef<HTMLDivElement>(null);
+  const initialCategoryRef = useRef<string | null>(null);
+  const pendingNavigationTargetRef = useRef<string | null>(null);
 
   // Compute header height to stick nav right under it
   useEffect(() => {
@@ -194,161 +193,157 @@ export default function MenuClient({ sections }: { sections: SectionType[] }) {
     };
   }, []);
 
-  // Compute category nav height for accurate scroll offset
   useEffect(() => {
-    if (typeof window === "undefined") return;
-    const el = navRef.current;
-    const update = () =>
-      setNavHeight(el instanceof HTMLElement ? el.offsetHeight : 0);
+    const nav = navRef.current;
+    const update = () => setNavHeight(nav?.offsetHeight ?? 0);
     update();
     let ro: ResizeObserver | null = null;
-    if (el instanceof HTMLElement && "ResizeObserver" in window) {
+    if (nav && "ResizeObserver" in window) {
       ro = new ResizeObserver(update);
-      ro.observe(el);
+      ro.observe(nav);
     }
     window.addEventListener("resize", update);
     return () => {
       window.removeEventListener("resize", update);
-      if (ro && el instanceof HTMLElement) ro.disconnect();
+      ro?.disconnect();
     };
-  }, [navRef]);
+  }, []);
+
+  const scrollToCategory = useCallback(
+    (categoryId: string, behavior: ScrollBehavior) => {
+      const section = document.getElementById(categoryId);
+      if (!section) return;
+
+      const header = document.querySelector("header");
+      const headerHeight =
+        header instanceof HTMLElement ? header.offsetHeight : 0;
+      const top =
+        section.getBoundingClientRect().top +
+        window.scrollY -
+        headerHeight -
+        (navRef.current?.offsetHeight ?? 0) -
+        8;
+      window.scrollTo({ top: Math.max(0, top), behavior });
+    },
+    [],
+  );
+
+  // Hash fragments are unavailable during server rendering. Wait to mount an
+  // image category until the client selects the requested category, so a deep
+  // link never downloads the default category first.
+  useEffect(() => {
+    const selectCategoryFromHash = () => {
+      const hash = window.location.hash.slice(1);
+      const hasValidHash = sections.some((section) => section.id === hash);
+      const categoryId = hasValidHash ? hash : (sections[0]?.id ?? "");
+
+      setActiveCategory(categoryId);
+      setIsCategoryReady(true);
+      setLoadedSections((previous) => {
+        if (previous.has(categoryId)) return previous;
+        const next = new Set(previous);
+        next.add(categoryId);
+        return next;
+      });
+      if (initialCategoryRef.current === null) {
+        initialCategoryRef.current = categoryId;
+      }
+      if (hasValidHash) scrollToCategory(categoryId, "auto");
+    };
+
+    selectCategoryFromHash();
+    window.addEventListener("hashchange", selectCategoryFromHash);
+    return () =>
+      window.removeEventListener("hashchange", selectCategoryFromHash);
+  }, [sections, scrollToCategory]);
 
   useEffect(() => {
+    if (!isCategoryReady) return;
+
     const observer = new IntersectionObserver(
       (entries) => {
-        entries.forEach((entry) => {
-          if (entry.isIntersecting) {
-            setActiveCategory(entry.target.id);
+        const pendingTarget = pendingNavigationTargetRef.current;
+        const sectionIds = entries
+          .filter(
+            (entry) =>
+              entry.isIntersecting &&
+              (!pendingTarget || entry.target.id === pendingTarget),
+          )
+          .map((entry) => entry.target.id);
+        if (sectionIds.length === 0) return;
+
+        if (pendingTarget && sectionIds.includes(pendingTarget)) {
+          pendingNavigationTargetRef.current = null;
+        }
+
+        setLoadedSections((previous) => {
+          let changed = false;
+          const next = new Set(previous);
+          for (const sectionId of sectionIds) {
+            if (!next.has(sectionId)) {
+              next.add(sectionId);
+              changed = true;
+            }
           }
+          return changed ? next : previous;
         });
       },
       {
-        rootMargin: "-30% 0px -70% 0px",
-        threshold: 0,
-      }
+        rootMargin: `-${headerOffset + navHeight + 8}px 0px 200px 0px`,
+      },
     );
 
-    navCategories.forEach((category) => {
-      const element = document.getElementById(category.id);
+    sections.forEach((section) => {
+      const element = document.getElementById(section.id);
       if (element) observer.observe(element);
     });
 
-    return () => {
-      navCategories.forEach((category) => {
-        const element = document.getElementById(category.id);
-        if (element) observer.unobserve(element);
-      });
-    };
-  }, [navCategories]);
+    return () => observer.disconnect();
+  }, [sections, isCategoryReady, headerOffset, navHeight]);
 
-  const scrollToCategoryId = (
-    id: string,
-    behavior: ScrollBehavior = "smooth"
-  ) => {
-    const el = document.getElementById(id);
-    if (!el) return false;
-    // Use scrollIntoView with CSS scroll-margin-top; avoids sticky nav mid-scroll shifts
-    el.scrollIntoView({ behavior, block: "start" });
-    return true;
-  };
+  useEffect(() => {
+    if (!isCategoryReady) return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const visible = entries
+          .filter((entry) => entry.isIntersecting)
+          .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
+        if (visible[0]) setActiveCategory(visible[0].target.id);
+      },
+      {
+        rootMargin: `-${headerOffset + navHeight + 8}px 0px -70% 0px`,
+      },
+    );
+
+    sections.forEach((section) => {
+      const element = document.getElementById(section.id);
+      if (element) observer.observe(element);
+    });
+
+    return () => observer.disconnect();
+  }, [sections, isCategoryReady, headerOffset, navHeight]);
 
   const handleCategoryClick = (categoryId: string) => {
-    setDeferRest(true); // ensure all sections rendered
-    setLastTargetId(categoryId);
+    if (!sections.some((section) => section.id === categoryId)) return;
 
-    // Try immediate smooth scroll; if element not yet present, retry a few frames
-    let attempts = 0;
-    const attempt = () => {
-      const ok = scrollToCategoryId(categoryId, "smooth");
-      if (!ok && attempts < 12) {
-        attempts += 1;
-        requestAnimationFrame(attempt);
-      } else if (ok) {
-        // Correct once after layout settles
-        requestAnimationFrame(() => scrollToCategoryId(categoryId, "auto"));
-        setTimeout(() => scrollToCategoryId(categoryId, "auto"), 200);
-
-        // Watch images in all sections up to the target; correct when they load
-        try {
-          const targetIndex = sections.findIndex((s) => s.id === categoryId);
-          if (targetIndex >= 0) {
-            const idsToWatch = sections
-              .slice(0, targetIndex + 1)
-              .map((s) => s.id);
-            const seen = new WeakSet<EventTarget>();
-            idsToWatch.forEach((id) => {
-              const sec = document.getElementById(id);
-              if (!sec) return;
-              sec.querySelectorAll("img").forEach((img) => {
-                const im = img as HTMLImageElement;
-                if (im.complete || seen.has(im)) return;
-                const onLoad = () => {
-                  seen.add(im);
-                  scrollToCategoryId(categoryId, "auto");
-                  im.removeEventListener("load", onLoad);
-                };
-                im.addEventListener("load", onLoad, { once: true });
-              });
-            });
-          }
-        } catch {}
-
-        // Additional timed corrections for late layout shifts
-        setTimeout(() => scrollToCategoryId(categoryId, "auto"), 500);
-        setTimeout(() => scrollToCategoryId(categoryId, "auto"), 900);
-      }
-    };
-    requestAnimationFrame(attempt);
-  };
-
-  // If header/nav heights change after a click, correct position once
-  useEffect(() => {
-    if (!lastTargetId) return;
-    // slight debounce to wait for style update
-    const t = setTimeout(() => scrollToCategoryId(lastTargetId, "auto"), 50);
-    return () => clearTimeout(t);
-  }, [headerOffset, navHeight, lastTargetId]);
-
-  // Support deep links like /menu/taverna#gustari
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    const hash = window.location.hash?.slice(1);
-    if (!hash) return;
-    setDeferRest(true);
-    setLastTargetId(hash);
-    // Attempt after paint
-    requestAnimationFrame(() => {
-      scrollToCategoryId(hash, "auto");
-      // correct after images/nav settle
-      setTimeout(() => scrollToCategoryId(hash, "auto"), 250);
-      // Watch images above and inside the target
-      try {
-        const targetIndex = sections.findIndex((s) => s.id === hash);
-        if (targetIndex >= 0) {
-          const idsToWatch = sections
-            .slice(0, targetIndex + 1)
-            .map((s) => s.id);
-          const seen = new WeakSet<EventTarget>();
-          idsToWatch.forEach((id) => {
-            const sec = document.getElementById(id);
-            if (!sec) return;
-            sec.querySelectorAll("img").forEach((img) => {
-              const im = img as HTMLImageElement;
-              if (im.complete || seen.has(im)) return;
-              const onLoad = () => {
-                seen.add(im);
-                scrollToCategoryId(hash, "auto");
-                im.removeEventListener("load", onLoad);
-              };
-              im.addEventListener("load", onLoad, { once: true });
-            });
-          });
-        }
-      } catch {}
-      setTimeout(() => scrollToCategoryId(hash, "auto"), 600);
-      setTimeout(() => scrollToCategoryId(hash, "auto"), 1000);
+    setActiveCategory(categoryId);
+    setIsCategoryReady(true);
+    setLoadedSections((previous) => {
+      if (previous.has(categoryId)) return previous;
+      const next = new Set(previous);
+      next.add(categoryId);
+      return next;
     });
-  }, []);
+    pendingNavigationTargetRef.current =
+      categoryId === activeCategory ? null : categoryId;
+    window.history.replaceState(
+      null,
+      "",
+      `${window.location.pathname}${window.location.search}#${categoryId}`,
+    );
+    scrollToCategory(categoryId, "smooth");
+  };
 
   if (!sections || sections.length === 0) {
     return (
@@ -393,15 +388,6 @@ export default function MenuClient({ sections }: { sections: SectionType[] }) {
 
   return (
     <div className="bg-[#1a1a1a] min-h-screen font-sans">
-      <Head>
-        {sections?.[0]?.items?.[0]?.image_url && (
-          <link
-            rel="preload"
-            as="image"
-            href={optimizeUrl(sections[0].items[0].image_url)}
-          />
-        )}
-      </Head>
       {/* JSON-LD: Breadcrumbs + Menu schema */}
       <Script id="ld-menu" type="application/ld+json">
         {ld}
@@ -415,22 +401,16 @@ export default function MenuClient({ sections }: { sections: SectionType[] }) {
       />
 
       <main>
-        {(deferRest ? sections : sections.slice(0, 1)).map((section, index) => (
-          <React.Fragment key={section.id}>
-            <MenuSection
-              id={section.id}
-              items={section.items.map((it) => ({
-                ...it,
-                image_url: optimizeUrl(it.image_url),
-              }))}
-              sectionIndex={index}
-              scrollMarginTop={headerOffset + navHeight + 8}
-            />
-          </React.Fragment>
+        {sections.map((section) => (
+          <MenuSection
+            key={section.id}
+            id={section.id}
+            items={section.items}
+            isLoaded={loadedSections.has(section.id)}
+            isPrioritySection={section.id === initialCategoryRef.current}
+            scrollMarginTop={headerOffset + navHeight + 8}
+          />
         ))}
-        {!deferRest && sections.length > 1 && (
-          <div aria-hidden className="h-24" />
-        )}
       </main>
     </div>
   );
